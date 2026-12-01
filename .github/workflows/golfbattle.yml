@@ -1,0 +1,101 @@
+name: golf-battle-mod-single
+"on":
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Direct URL to the Golf Battle IPA"
+        required: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          brew install ldid
+          curl -L -o insert_dylib https://github.com/Tyilo/insert_dylib/releases/download/1.0/insert_dylib
+          chmod +x insert_dylib
+          sudo mv insert_dylib /usr/local/bin/insert_dylib
+
+      - name: Write dylib source
+        run: |
+          mkdir -p src
+          cat > src/golfmod.m <<'EOF'
+          #import <Foundation/Foundation.h>
+          #import <UIKit/UIKit.h>
+          #import <StoreKit/StoreKit.h>
+          #import <substrate.h>
+
+          // FILL: multiplier global from IL2CPP dump (Golf Battle build)
+          static uintptr_t g_multiplier_addr = 0x0;
+
+          static void (*orig_addPayment)(id, SEL, SKPayment *) = NULL;
+
+          static void hook_addPayment(id self, SEL _cmd, SKPayment *payment) {
+              NSLog(@"[golfmod] blocked payment: %@", payment.productIdentifier);
+          }
+
+          __attribute__((constructor))
+          static void golfmod_init(void) {
+              MSHookMessageEx(objc_getClass("SKPaymentQueue"),
+                              @selector(addPayment:),
+                              (IMP)hook_addPayment,
+                              (IMP *)&orig_addPayment);
+
+              if (g_multiplier_addr) {
+                  volatile float *mp = (volatile float *)g_multiplier_addr;
+                  *mp = 999.0f;
+                  NSLog(@"[golfmod] multiplier set to 999");
+              } else {
+                  NSLog(@"[golfmod] multiplier addr not set (FILL)");
+              }
+
+              NSLog(@"[golfmod] loaded");
+          }
+          EOF
+
+      - name: Compile dylib
+        run: |
+          clang -dynamiclib -arch arm64 -isysroot $(xcrun --sdk iphoneos --show-sdk-path) \
+            -framework Foundation -framework UIKit -framework StoreKit -lsubstrate \
+            -o libgolfmod.dylib src/golfmod.m
+
+      - name: Download IPA
+        run: |
+          curl -L -o golfbattle.ipa "${{ github.event.inputs.ipa_url }}"
+
+      - name: Extract IPA
+        run: |
+          rm -rf payload && mkdir payload
+          unzip -q golfbattle.ipa -d payload
+          APP=$(ls payload/Payload | head -n1)
+          echo "APP=$APP" >> $GITHUB_ENV
+          echo "BINARY=$(plutil -extract CFBundleExecutable raw payload/Payload/$APP/Info.plist)" >> $GITHUB_ENV
+
+      - name: Inject dylib
+        run: |
+          APP="${{ env.APP }}"
+          BIN="${{ env.BINARY }}"
+          cp libgolfmod.dylib "payload/Payload/$APP/libgolfmod.dylib"
+          insert_dylib --inplace "@executable_path/libgolfmod.dylib" \
+            "payload/Payload/$APP/$BIN"
+
+      - name: Re-sign
+        run: |
+          APP="${{ env.APP }}"
+          ldid -S "payload/Payload/$APP/libgolfmod.dylib"
+          ldid -S "payload/Payload/$APP/${{ env.BINARY }}"
+
+      - name: Repackage IPA
+        run: |
+          cd payload
+          zip -qr ../golfbattle-mod.ipa Payload
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: golfbattle-mod-ipa
+          path: golfbattle-mod.ipa
